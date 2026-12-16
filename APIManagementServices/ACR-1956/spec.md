@@ -30,6 +30,94 @@ https://techcommunity.microsoft.com/blog/integrationsonazureblog/rotating-creden
 - Out of scope: Named values are NOT rotated.
 - Requirement sources: Subscription - Regenerate Primary Key / Regenerate Secondary Key REST APIs.
 
+## User-targeted rotation extension (decisions 2026-12-15)
+
+**Status:** Implemented in `Invoke-ApimKeyRotation.ps1`. The historical
+implementation, test, and verification records below describe the existing
+workflow, not this extension.
+
+Add a new mode alongside the existing rotation workflow. Existing behavior and
+approvals remain available for a separate run. In the new mode:
+
+- Read one UTF-8 input file per APIM service from
+  `APIManagementServices\ACR-1956\RotationKeyUsers\<APIM Service Name>-RotationKeyUsers.csv`.
+  The operator creates the folder and supplies the files. Each file has the header
+  `ApimServiceId,UserName,EmailAddress,Inclusion`, for example:
+
+  ```csv
+  ApimServiceId,UserName,EmailAddress,Inclusion
+  "/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ApiManagement/service/<service>","Jane Doe","jane@contoso.com",excluded
+  "/subscriptions/<id>/resourceGroups/<group>/providers/Microsoft.ApiManagement/service/<service>","Sergio Herrero","sergio.herrero@broadsign.com",included
+  ```
+
+- Validate the service ID against the service being processed. Match email
+  addresses case-insensitively within that service and verify the user name.
+  Conflicting or ambiguous entries must not authorize rotation. A row whose user
+  name or email does not match is an exceptional non-rotation case: skip only
+  the incorrect entry, report it separately for correction or a later round,
+  and allow other valid entries to proceed.
+- Resolve APIM subscriptions to their owners. Only active subscriptions owned
+  by users marked `included` are eligible. Users marked `excluded`, users not
+  listed, inactive subscriptions, unowned subscriptions and built-in
+  subscriptions are not rotated in this mode. Rotate both primary and secondary
+  keys for eligible subscriptions; this mode does not select just one key.
+- Show the included users and their eligible subscriptions before requesting
+  one explicit approval for the APIM service. That decision covers all eligible
+  subscriptions from that service's file. There are no individual user or
+  subscription approval prompts in this mode; rejection skips the entire
+  selection.
+- At the end of execution, separately report unowned subscriptions, built-in
+  subscriptions, excluded users and their subscriptions, unlisted users and
+  their subscriptions, and unmatched user entries. Report inactive
+  subscriptions as skipped. Unowned and built-in subscriptions can be considered
+  in a separate run using the existing workflow and its approvals.
+- Preserve `-WhatIf`, decision and action auditing, failure handling and the
+  existing restrictions on key values, Note content and other secrets. The
+  approval is still required under `-WhatIf`, but no keys are regenerated.
+
+### Usage and input handling
+
+Put each input file in the `RotationKeyUsers` folder beside the script. Copy
+`example.csv` to `<APIM Service Name>-RotationKeyUsers.csv` and replace its
+placeholder values. User input files are Git-ignored because they contain
+personal information; only the mock example is tracked. Run from PowerShell 7:
+
+```powershell
+.\Invoke-ApimKeyRotation.ps1 -UserTargeted -WhatIf
+.\Invoke-ApimKeyRotation.ps1 -UserTargeted
+```
+
+In this mode, omit `-RotateKey` or specify `-RotateKey All`; `Primary` and
+`Secondary` are rejected. The selected subscription snapshot is displayed
+before the single service approval. The script rechecks the owner and active
+state after approval and skips any subscription that changed or disappeared.
+`-Confirm` does not add individual
+confirmation prompts in this mode. A missing, empty, unreadable or structurally
+invalid file fails that service without rotation; other services can still
+proceed. Invalid rows are reported separately and skipped. Duplicate email rows
+are all rejected, including duplicates with conflicting inclusion values.
+Subscriptions whose owner cannot be resolved are skipped and reported separately.
+The run folder contains `user-targeting-report.md` with the selection and
+non-rotation categories alongside the existing reports and audit log.
+
+### Extension acceptance criteria
+
+- [ ] UAC1: The new mode reads the service-specific file and validates its
+  service ID, user names, email addresses and inclusion values without selecting
+  a different service's users.
+- [ ] UAC2: An unmatched name or email skips and separately reports that entry
+  without blocking other valid entries. Conflicting or ambiguous entries do
+  not authorize rotation.
+- [ ] UAC3: Only active, non-built-in subscriptions owned by included users
+  have both keys regenerated after service approval; excluded and unlisted
+  users, unowned subscriptions and built-in subscriptions are never rotated.
+- [ ] UAC4: The selection is shown before one approval per service; rejection
+  skips the selection, and no per-user or per-subscription approval is needed.
+- [ ] UAC5: The end-of-run report distinguishes each requested non-rotation
+  category and includes the subscriptions of excluded and unlisted users.
+- [ ] UAC6: The existing workflow remains available, existing audit and
+  secret-handling safeguards apply, and `-WhatIf` makes no regeneration calls.
+
 ## Closed decisions (round 2, user answers)
 
 - D1 Rotation order: no fixed order. Run-time flag `-RotateKey Primary|Secondary|All` (user chooses).

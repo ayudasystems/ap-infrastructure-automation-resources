@@ -15,19 +15,25 @@
     Primary, Secondary or All. Required for a run.
 .PARAMETER OutputRoot
     Folder that receives a timestamped report folder (default: reports next to this script).
+.PARAMETER UserTargeted
+    Read per-service user lists from RotationKeyUsers and rotate both keys for included users only.
 .PARAMETER WhatIf
     Simulates key regeneration without changing keys. Authentication, inventory, approval prompts and reports still run.
 .EXAMPLE
     .\Invoke-ApimKeyRotation.ps1 -RotateKey Primary -WhatIf
 .EXAMPLE
     .\Invoke-ApimKeyRotation.ps1 -RotateKey All -OutputRoot C:\Reports
+.EXAMPLE
+    .\Invoke-ApimKeyRotation.ps1 -UserTargeted -WhatIf
 #>
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
     [ValidateSet('Primary', 'Secondary', 'All')]
     [string]$RotateKey,
 
-    [string]$OutputRoot = (Join-Path $PSScriptRoot 'reports')
+    [string]$OutputRoot = (Join-Path $PSScriptRoot 'reports'),
+
+    [switch]$UserTargeted
 )
 
 $script:ApimApiVersion = '2024-05-01'
@@ -316,6 +322,124 @@ function Get-ApimInventory {
     }
 }
 
+function Get-UserTargetPlan {
+    [CmdletBinding()]
+    param([object]$Service, [object]$Inventory, [string]$InputFolder)
+
+    $path = Join-Path $InputFolder "$($Service.Name)-RotationKeyUsers.csv"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "User list not found for service '$($Service.Name)': $path"
+    }
+    $rows = @(Import-Csv -LiteralPath $path -Encoding utf8 -ErrorAction Stop)
+    if ($rows.Count -eq 0) { throw "User list for service '$($Service.Name)' is empty." }
+    foreach ($column in 'ApimServiceId', 'UserName', 'EmailAddress', 'Inclusion') {
+        if ($column -notin $rows[0].PSObject.Properties.Name) {
+            throw "User list for service '$($Service.Name)' is missing column '$column'."
+        }
+    }
+
+    $users = @(Invoke-ApimRequest -Method GET -Path (Get-ApimPath $Service 'users') | ForEach-Object {
+        $p = $_.properties
+        $user = [pscustomobject]@{
+            Id = [string]$_.name
+            Name = ("$($p.firstName) $($p.lastName)").Trim()
+            Email = [string]$p.email
+        }
+        if ($p -and $p.PSObject.Properties['note']) { $p.note = $null }
+        $user
+    })
+    $exceptions = [System.Collections.Generic.List[object]]::new()
+    $decisions = @{}
+    $emailCounts = @{}
+    foreach ($row in $rows) {
+        $email = ([string]$row.EmailAddress).Trim().ToLowerInvariant()
+        if ($email) {
+            if (-not $emailCounts.ContainsKey($email)) { $emailCounts[$email] = 0 }
+            $emailCounts[$email]++
+        }
+    }
+    foreach ($row in $rows) {
+        $email = ([string]$row.EmailAddress).Trim().ToLowerInvariant()
+        $name = ([string]$row.UserName).Trim()
+        $inclusion = ([string]$row.Inclusion).Trim().ToLowerInvariant()
+        $matches = @($users | Where-Object { $email -and $_.Email.Trim().ToLowerInvariant() -eq $email })
+        $reason = if (([string]$row.ApimServiceId).Trim().TrimEnd('/') -ine $Service.Id.TrimEnd('/')) { 'Service ID mismatch' }
+        elseif (-not $email -or -not $name) { 'Name or email missing' }
+        elseif ($emailCounts[$email] -gt 1) { 'Duplicate or conflicting email entries' }
+        elseif ($inclusion -notin 'included', 'excluded') { 'Invalid inclusion value' }
+        elseif ($matches.Count -ne 1) { 'Email not found or ambiguous' }
+        elseif ($matches[0].Name -ine $name) { 'User name mismatch' }
+        else { '' }
+        if ($reason) {
+            $exceptions.Add([pscustomobject]@{ UserName = $name; EmailAddress = $email; Reason = $reason })
+            continue
+        }
+        $decisions[$matches[0].Id] = $inclusion
+    }
+
+    $selected = [System.Collections.Generic.List[object]]::new()
+    $report = [System.Collections.Generic.List[object]]::new()
+    foreach ($user in $users) {
+        $decision = if ($decisions.ContainsKey($user.Id)) { $decisions[$user.Id] } else { 'unlisted' }
+        $owned = @($Inventory.Subscriptions | Where-Object {
+            $_.OwnerId -and ($_.OwnerId.TrimEnd('/') -ieq "$($Service.Id)/users/$($user.Id)" -or
+                $_.OwnerId.TrimEnd('/') -ieq "/users/$($user.Id)")
+        })
+        if ($owned.Count -eq 0) {
+            $report.Add([pscustomobject]@{ Category = $decision; UserName = $user.Name; EmailAddress = $user.Email; Subscription = ''; Reason = 'No subscriptions' })
+        }
+        foreach ($sub in $owned) {
+            if ($sub.Sid -ieq 'master') { continue }
+            $category = $decision
+            $reason = ''
+            if ($decision -eq 'included' -and $sub.State -ine 'active') {
+                $category = 'inactive'; $reason = "State: $($sub.State)"
+            }
+            elseif ($decision -eq 'included') {
+                $selected.Add($sub)
+            }
+            $report.Add([pscustomobject]@{ Category = $category; UserName = $user.Name; EmailAddress = $user.Email; Subscription = "$($sub.DisplayName) ($($sub.Sid))"; Reason = $reason })
+        }
+    }
+    foreach ($sub in $Inventory.Subscriptions) {
+        $category = if ($sub.Sid -ieq 'master') { 'built-in' }
+        elseif ([string]::IsNullOrWhiteSpace($sub.OwnerId)) { 'unowned' }
+        elseif (@($users | Where-Object {
+            $sub.OwnerId.TrimEnd('/') -ieq "$($Service.Id)/users/$($_.Id)" -or $sub.OwnerId.TrimEnd('/') -ieq "/users/$($_.Id)"
+        }).Count -eq 0) { 'unresolved owner' }
+        else { continue }
+        $report.Add([pscustomobject]@{ Category = $category; UserName = ''; EmailAddress = ''; Subscription = "$($sub.DisplayName) ($($sub.Sid))"; Reason = [string]$sub.OwnerId })
+    }
+    [pscustomobject]@{ Selected = @($selected); Report = @($report); Exceptions = @($exceptions) }
+}
+
+function Write-UserTargetReport {
+    param([object[]]$Plans, [string]$OutputFolder)
+    $md = [System.Collections.Generic.List[string]]::new()
+    $md.Add('# User-targeted rotation selection and exceptions')
+    foreach ($entry in $Plans) {
+        $md.Add('')
+        $md.Add("## $(ConvertTo-MdCell $entry.Service.Name) ($(ConvertTo-MdCell $entry.Service.Id))")
+        foreach ($category in 'included', 'excluded', 'unlisted', 'inactive', 'unowned', 'built-in', 'unresolved owner') {
+            $md.Add('')
+            $md.Add("### $category")
+            $md.Add('| User | Email | Subscription | Reason |')
+            $md.Add('|---|---|---|---|')
+            foreach ($item in @($entry.Plan.Report | Where-Object { $_.Category -eq $category })) {
+                $md.Add("| $(ConvertTo-MdCell $item.UserName) | $(ConvertTo-MdCell $item.EmailAddress) | $(ConvertTo-MdCell $item.Subscription) | $(ConvertTo-MdCell $item.Reason) |")
+            }
+        }
+        $md.Add('')
+        $md.Add('### Unmatched or invalid entries')
+        $md.Add('| User | Email | Reason |')
+        $md.Add('|---|---|---|')
+        foreach ($item in $entry.Plan.Exceptions) {
+            $md.Add("| $(ConvertTo-MdCell $item.UserName) | $(ConvertTo-MdCell $item.EmailAddress) | $(ConvertTo-MdCell $item.Reason) |")
+        }
+    }
+    Set-Content -LiteralPath (Join-Path $OutputFolder 'user-targeting-report.md') -Value ($md -join "`n") -Encoding utf8 -WhatIf:$false -Confirm:$false
+}
+
 # ---------------------------------------------------------------- audit log
 
 function Initialize-RotationLog {
@@ -385,6 +509,19 @@ function Confirm-ServiceRotation {
     return $approved
 }
 
+function Confirm-UserTargetRotation {
+    param([object]$Service, [object]$Plan)
+    Write-Host ''
+    Write-Host "Selected users and active subscriptions for '$($Service.Name)':"
+    foreach ($item in @($Plan.Report | Where-Object { $_.Category -eq 'included' -and $_.Subscription })) {
+        Write-Host "  $($item.UserName) <$($item.EmailAddress)> - $($item.Subscription)"
+    }
+    Write-Host 'Both primary and secondary keys will be regenerated for the entire selection.'
+    $approved = Read-Approval "Rotate both keys for all selected subscriptions on '$($Service.Name)'? (y/N)"
+    Register-Decision -Service $Service -Scope 'All' -Approved $approved
+    return $approved
+}
+
 function Confirm-MasterRotation {
     [CmdletBinding()]
     param([object]$Service, [string]$RotateKey)
@@ -400,7 +537,7 @@ function Confirm-MasterRotation {
 
 function Invoke-KeyRotation {
     [CmdletBinding(SupportsShouldProcess = $true)]
-    param([object]$Service, [string]$RotateKey)
+    param([object]$Service, [string]$RotateKey, [object[]]$TargetSubscriptions)
 
     $operations = switch ($RotateKey) {
         'Primary' { @('Primary') }
@@ -422,8 +559,31 @@ function Invoke-KeyRotation {
         Add-RotationLogRow -Row $row -LogPath $script:RotationLogPath
     }
 
-    $subscriptions = @(Invoke-ApimRequest -Method GET -Path (Get-ApimPath $Service 'subscriptions'))
+    $subscriptions = if ($PSBoundParameters.ContainsKey('TargetSubscriptions')) {
+        $current = @(Invoke-ApimRequest -Method GET -Path (Get-ApimPath $Service 'subscriptions') | ForEach-Object {
+            [pscustomobject]@{ Sid = [string]$_.name; State = [string]$_.properties.state; OwnerId = [string]$_.properties.ownerId }
+        })
+        foreach ($target in @($TargetSubscriptions | Where-Object { $_.Sid -ine 'master' })) {
+            $matching = @($current | Where-Object { $_.Sid -ieq $target.Sid })
+            if ($matching.Count -ne 1 -or $matching[0].State -ine 'active' -or
+                $matching[0].OwnerId.TrimEnd('/') -ine $target.OwnerId.TrimEnd('/')) {
+                $r = [pscustomobject]@{
+                    Service = $Service.Name; Subscription = "$($target.DisplayName) ($($target.Sid))"
+                    Owner = $target.OwnerId; KeyRotated = 'n/a'; Result = 'skipped'
+                }
+                Write-Warning "Subscription '$($target.Sid)' was skipped because its state or owner changed after selection."
+                Add-Action $r
+                $r
+                continue
+            }
+            [pscustomobject]@{ name = $target.Sid; properties = [pscustomobject]@{
+                displayName = $target.DisplayName; state = $target.State; ownerId = $target.OwnerId
+            } }
+        }
+    }
+    else { @(Invoke-ApimRequest -Method GET -Path (Get-ApimPath $Service 'subscriptions')) }
     foreach ($sub in $subscriptions) {
+        if ($sub.PSObject.Properties['KeyRotated']) { $sub; continue }
         $sid = [string]$sub.name
         $label = "$($sub.properties.displayName) ($sid)"
         $owner = if ($sub.properties.ownerId) { [string]$sub.properties.ownerId } else { 'n/a' }
@@ -583,9 +743,13 @@ function Write-RotationSummary {
 
 function Invoke-ApimKeyRotationMain {
     [CmdletBinding(SupportsShouldProcess = $true)]
-    param([string]$RotateKey, [string]$OutputRoot)
+    param([string]$RotateKey, [string]$OutputRoot, [switch]$UserTargeted)
 
-    if ($RotateKey -notin 'Primary', 'Secondary', 'All') {
+    if ($UserTargeted -and $RotateKey -and $RotateKey -ne 'All') {
+        throw 'User-targeted mode rotates both keys; omit -RotateKey or specify All.'
+    }
+    if ($UserTargeted) { $RotateKey = 'All' }
+    elseif ($RotateKey -notin 'Primary', 'Secondary', 'All') {
         throw 'Parameter -RotateKey (Primary, Secondary or All) is required.'
     }
     if (-not $OutputRoot) { $OutputRoot = Join-Path $PSScriptRoot 'reports' }
@@ -605,6 +769,7 @@ function Invoke-ApimKeyRotationMain {
     Write-Host "Reports: $runFolder"
 
     $allResults = [System.Collections.Generic.List[object]]::new()
+    $targetPlans = [System.Collections.Generic.List[object]]::new()
     $failures = 0
     $azureSubscriptions = @(Get-AzureSubscriptionList)
     if ($azureSubscriptions.Count -eq 0) { Write-Host 'No Azure subscriptions are available for this account.' }
@@ -625,17 +790,39 @@ function Invoke-ApimKeyRotationMain {
             $nonEmpty = if ($inventory.Notes) { $inventory.Notes.NonEmptyNoteCount } else { 'n/a' }
             Write-Host "Inventory taken. Users with a non-empty Note: $nonEmpty"
 
-            if (Confirm-ServiceRotation -Service $service -RotateKey $RotateKey) {
-                $results = @(Invoke-KeyRotation -Service $service -RotateKey $RotateKey)
+            $plan = $null
+            $noTargets = $false
+            if ($UserTargeted) {
+                $plan = Get-UserTargetPlan -Service $service -Inventory $inventory -InputFolder (Join-Path $PSScriptRoot 'RotationKeyUsers')
+                $targetPlans.Add([pscustomobject]@{ Service = $service; Plan = $plan })
+                Write-UserTargetReport -Plans @($targetPlans) -OutputFolder $runFolder
+                if ($plan.Exceptions.Count) {
+                    Write-Warning "$($plan.Exceptions.Count) invalid user list entries for '$($service.Name)' were skipped; see user-targeting-report.md."
+                }
+                $approved = if ($plan.Selected.Count) { Confirm-UserTargetRotation -Service $service -Plan $plan } else {
+                    Write-Host "No eligible subscriptions for '$($service.Name)'; no rotation approval requested."
+                    $noTargets = $true
+                    $false
+                }
+            }
+            else { $approved = Confirm-ServiceRotation -Service $service -RotateKey $RotateKey }
+            if ($approved) {
+                if ($UserTargeted) {
+                    $results = @(Invoke-KeyRotation -Service $service -RotateKey All -TargetSubscriptions $plan.Selected -Confirm:$false)
+                }
+                else { $results = @(Invoke-KeyRotation -Service $service -RotateKey $RotateKey) }
             }
             else {
+                $skipResult = if ($noTargets) { 'skipped' } else { 'skipped (service rejected)' }
+                $skipDecision = if ($noTargets) { 'n/a' } else { 'rejected' }
+                $skipOutcome = if ($noTargets) { 'skipped' } else { 'not executed (rejected)' }
                 Add-RotationLogRow -LogPath $script:RotationLogPath -Row @{
                     Service = $service.Name; Subscription = 'n/a'; KeyRotated = 'n/a'; Owner = 'n/a'; Timestamp = Get-UtcTimestamp
-                    SignedInIdentity = Get-SignedInIdentity; Result = 'skipped (service rejected)'
+                    SignedInIdentity = Get-SignedInIdentity; Result = $skipResult
                     AzureSubscription = "$($service.AzureSubscriptionName) ($($service.AzureSubscriptionId))"
-                    EventType = 'skip'; Decision = 'rejected'; Scope = $RotateKey; Outcome = 'not executed (rejected)'
+                    EventType = 'skip'; Decision = $skipDecision; Scope = $RotateKey; Outcome = $skipOutcome
                 }
-                $results = @([pscustomobject]@{ Service = $service.Name; Subscription = 'n/a'; KeyRotated = 'n/a'; Owner = 'n/a'; Result = 'skipped (service rejected)' })
+                $results = @([pscustomobject]@{ Service = $service.Name; Subscription = 'n/a'; KeyRotated = 'n/a'; Owner = 'n/a'; Result = $skipResult })
             }
             foreach ($r in $results) { $allResults.Add($r) }
             $failures += @($results | Where-Object { (ConvertTo-SafeResult $_.Result) -like 'failed*' }).Count
@@ -667,18 +854,23 @@ function Invoke-ApimKeyRotationMain {
     }
 
     Write-RotationSummary -Results $allResults
+    if ($UserTargeted -and $targetPlans.Count) {
+        Write-Host "User selection and non-rotation report: $(Join-Path $runFolder 'user-targeting-report.md')"
+    }
     if ($failures -gt 0) { return 1 }
     return 0
 }
 
 # Run the main flow only when invoked as a script, never when dot-sourced.
 if ($MyInvocation.InvocationName -ne '.') {
-    if (-not $RotateKey) {
+    if (-not $RotateKey -and -not $UserTargeted) {
         Write-Host @'
 Usage:
   .\Invoke-ApimKeyRotation.ps1 -RotateKey <Primary|Secondary|All> [-OutputRoot <path>] [-WhatIf] [-Confirm]
+  .\Invoke-ApimKeyRotation.ps1 -UserTargeted [-OutputRoot <path>] [-WhatIf]
 
   -RotateKey   Required. Select the primary key, secondary key, or both (All).
+  -UserTargeted  Read RotationKeyUsers CSV files and rotate both keys for included users.
   -OutputRoot  Optional. Report folder; defaults to 'reports' next to the script.
   -WhatIf      Simulate key regeneration without changing keys. Authentication,
                inventory, approval prompts, and reports still run.
@@ -690,6 +882,6 @@ Examples:
 '@
         exit 1
     }
-    $exitCode = Invoke-ApimKeyRotationMain -RotateKey $RotateKey -OutputRoot $OutputRoot
+    $exitCode = Invoke-ApimKeyRotationMain -RotateKey $RotateKey -OutputRoot $OutputRoot -UserTargeted:$UserTargeted
     exit ([int]($exitCode | Select-Object -Last 1))
 }
