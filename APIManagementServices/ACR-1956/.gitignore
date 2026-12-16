@@ -1,1 +1,3 @@
 ﻿/reports/
+/RotationKeyUsers/*
+!/RotationKeyUsers/example.csv

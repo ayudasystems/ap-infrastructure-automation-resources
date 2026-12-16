@@ -52,7 +52,7 @@ Describe 'Discovery, inventory and Note check' {
 
     It 'Given an invalid answer then a valid one When the user picks Then it asks again' {
         Mock Write-Host {}
-        $script:ans = [System.Collections.Generic.Queue[string]]::new(@('9', 'x', '1'))
+        $script:ans = [System.Collections.Generic.Queue[string]]::new([string[]]@('9', 'x', '1'))
         Mock Read-Host { $script:ans.Dequeue() }
         $subs = @([pscustomobject]@{ subscriptionId = 'a'; displayName = 'A'; state = 'Enabled' })
         (Select-AzureSubscription -Subscriptions $subs).subscriptionId | Should -Be 'a'
